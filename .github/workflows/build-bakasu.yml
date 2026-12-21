@@ -1,0 +1,704 @@
+name: Build OnePlus 6 kernel (BakaSU + SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      with_root:
+        description: "Add BakaSU + SUSFS (false = plain kernel without root)"
+        type: boolean
+        default: true
+      source_repo:
+        description: "Kernel source repo (checked out directly, so no fork sync is needed)"
+        type: string
+        default: "EdwinMoq/android_kernel_oneplus_sdm845"
+      source_branch:
+        description: "Kernel branch. Empty = the repo's default branch (lineage-23.2-4.19 at the time of writing)"
+        type: string
+        default: ""
+      source_commit:
+        description: "Kernel commit to build. Empty = latest on the branch (the old ROM kernel was 78b1551a71ea)"
+        type: string
+        default: ""
+      bakasu_ref:
+        description: "BakaSU commit or branch (5d6d1843 = tested, boots, UAPI 6, works with manager 35262-35309. 07ca95c = manager 35337, does NOT build yet: needs a newer SUSFS than the 4.19 port. d5e9e025 = old, UAPI 5)"
+        type: string
+        default: "5d6d1843"
+      susfs_v24:
+        description: "EXPERIMENTAL: SUSFS v2.4.0 (NonGKI bundle) instead of the v2.3.0 port. Needed for BakaSU 35337 / sus_path uid filter. Also set bakasu_ref to 07ca95c or main"
+        type: boolean
+        default: false
+      publish_release:
+        description: "Also publish the zip as a GitHub Release (public download link)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+
+      - name: Resolve source commit
+        if: ${{ inputs.source_commit != '' }}
+        run: |
+          URL="https://api.github.com/repos/${{ inputs.source_repo }}/commits/${{ inputs.source_commit }}"
+          SHA=""
+          for i in 1 2 3 4 5; do
+            SHA=$(curl -sf -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" "$URL" | python3 -c "import sys,json; print(json.load(sys.stdin)['sha'])" 2>/dev/null) && [ -n "$SHA" ] && break
+            echo "attempt $i failed, retrying in 10s"
+            sleep 10
+          done
+          if [ -z "$SHA" ]; then
+            echo "Could not resolve the commit. API answered:"
+            curl -s -i -H "Authorization: Bearer ${{ github.token }}" "$URL" | head -15
+            exit 1
+          fi
+          echo "Resolved to $SHA"
+          echo "SRC_SHA=$SHA" >> $GITHUB_ENV
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ env.SRC_SHA || inputs.source_branch }}
+          fetch-depth: 1
+
+      - name: Record what was checked out
+        run: |
+          echo "SRC_SHA=$(git rev-parse --short=12 HEAD)" >> $GITHUB_ENV
+          git log -1 --format='Building kernel source commit %h (%cd): %s' --date=short
+          echo "localversion files:"; cat localversion-cip localversion-st 2>/dev/null || true
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            bc bison flex libssl-dev libelf-dev cpio zip curl git python3 device-tree-compiler
+
+      - name: Show compiler
+        run: |
+          clang --version | head -2
+          ld.lld --version | head -1
+
+      - name: Add BakaSU and SUSFS patches
+        if: ${{ inputs.with_root }}
+        run: |
+          set -e
+          git clone https://github.com/Baka-SU/BakaSU.git BakaSU
+          git -C BakaSU checkout "${{ inputs.bakasu_ref }}"
+          echo "BAKASU_SHA=$(git -C BakaSU rev-parse --short=8 HEAD)" >> $GITHUB_ENV
+          echo "BAKASU_DESC=$(git -C BakaSU describe --tags --always)" >> $GITHUB_ENV
+          echo "BakaSU at: $(git -C BakaSU describe --tags --always)"
+          git -C BakaSU log -1 --format='%h %cd %s' --date=short
+          # Some BakaSU commits refuse to build until SUSFS catches up. Fail early with a clear message.
+          if grep -rn "Please wait susfs update" BakaSU/kernel 2>/dev/null; then
+            echo "::error::This BakaSU commit blocks the build until SUSFS catches up. Run again with bakasu_ref = 5d6d1843 (last known good)."
+            exit 1
+          fi
+          git clone --depth=1 https://github.com/fabiannabil1/susfs-4.19-nongki.git ../susfs-port
+          P=$(ls -d ../susfs-port/patches/*/ | head -1)
+          if [ ! -f "$P/0002-susfs-v2.3.0-4.19.patch" ]; then
+            echo "::error::SUSFS port layout changed. Patch not found. Contents:"
+            ls -R ../susfs-port/patches
+            exit 1
+          fi
+          ln -sfn ../BakaSU/kernel drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          python3 - << 'PYEOF'
+          p = "drivers/Kconfig"
+          lines = open(p).read().split("\n")
+          if not any("kernelsu" in l for l in lines):
+              idx = max(i for i, l in enumerate(lines) if l.startswith("endmenu"))
+              lines.insert(idx, 'source "drivers/kernelsu/Kconfig"')
+              open(p, "w").write("\n".join(lines))
+              print("drivers/Kconfig edited")
+          else:
+              print("drivers/Kconfig already has kernelsu")
+          PYEOF
+          echo "KernelSU linked:"; ls drivers/kernelsu/ | head -5
+          if [ "${{ inputs.susfs_v24 }}" = "true" ]; then
+            git clone --depth=1 https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git ../susfs-v24
+            PATCH_FILE=$(find ../susfs-v24 -name 'susfs_patch_to_4.19.patch' | head -1)
+            [ -n "$PATCH_FILE" ] || { echo "::error::susfs_patch_to_4.19.patch not found in NonGKI_Kernel_Build_2nd"; ls -R ../susfs-v24 | head -40; exit 1; }
+            echo "Using SUSFS patch: $PATCH_FILE"; grep -m3 -n "SUSFS_VERSION" "$PATCH_FILE" || true
+            echo "SUSFS_MODE=v2.4.0" >> $GITHUB_ENV
+          else
+            PATCH_FILE="$P/0002-susfs-v2.3.0-4.19.patch"
+            echo "SUSFS_MODE=v2.3.0" >> $GITHUB_ENV
+          fi
+          if [ "${{ inputs.susfs_v24 }}" = "true" ]; then
+            # GNU patch with fuzz: the v2.4.0 patch was made for a slightly different 4.19 tree, so some context lines differ
+            patch -p1 -F3 -N --batch --no-backup-if-mismatch < "$PATCH_FILE" 2>&1 | tee patch.log || true
+            # SUSFS v2.4.0 has no KernelSU hook sites. Take only the hook hunks from the v2.3.0 port patch.
+            python3 - "$P/0002-susfs-v2.3.0-4.19.patch" ../hooks-from-port.patch << 'PYEOF' | tee -a patch.log
+          import re, sys
+          CORE = re.compile(r"susfs_|CONFIG_KSU_SUSFS_|\bmy_|SUS_")
+          HOOK = re.compile(r"ksu_|\bis_su_session\b|\bfname\b|orig_flow")
+          ALLOWED = ("susfs_is_current_proc_no_su", "susfs_is_sdcard_android_data_not_decrypted")
+          # files only the KernelSU hooks touch (the v2.4.0 patch does not): take every hunk as it is
+          OWN = {"fs/exec.c", "fs/open.c", "fs/read_write.c", "kernel/reboot.c", "drivers/input/input.c"}
+          def core_left(txt):
+              for a in ALLOWED:
+                  txt = txt.replace(a, "")
+              return CORE.search(txt)
+          def segments(run):
+              # split a run of added lines into self-contained pieces: #if..#endif groups, or plain code
+              segs, cur, depth = [], [], 0
+              for t in run:
+                  st = t.strip()
+                  if st.startswith("#if") and depth == 0 and cur:
+                      segs.append(cur); cur = []
+                  cur.append(t)
+                  if st.startswith("#if"):
+                      depth += 1
+                  elif st.startswith("#endif"):
+                      depth -= 1
+                      if depth <= 0:
+                          depth = 0; segs.append(cur); cur = []
+              if cur:
+                  segs.append(cur)
+              return segs
+          def keep_seg(seg):
+              txt = "\n".join(seg)
+              return "ksu_" in txt and not core_left(txt)
+          def filter_hunk(h):
+              lines = h.split("\n")
+              m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)", lines[0])
+              if not m:
+                  return None, []
+              body = lines[1:]
+              while body and body[-1] == "":
+                  body.pop()
+              out, dropped, kept_any, i, need = [], [], False, 0, 0
+              while i < len(body):
+                  l = body[i]
+                  if l.startswith("+"):
+                      j = i
+                      while j < len(body) and body[j].startswith("+"):
+                          j += 1
+                      run = [x[1:] for x in body[i:j]]
+                      for seg in segments(run):
+                          if keep_seg(seg):
+                              out += ["+" + x for x in seg]; kept_any = True
+                              need += sum(1 for x in seg if x.strip().startswith("#if")) - sum(1 for x in seg if x.strip().startswith("#endif"))
+                          elif need > 0 and seg and seg[0].strip().startswith("#endif"):
+                              # closes a conditional we opened in a kept piece
+                              out += ["+" + x for x in seg]; need -= 1
+                          elif "ksu_" in "\n".join(seg):
+                              dropped.append("\n".join(seg).strip())
+                      i = j
+                  else:
+                      out.append(l); i += 1
+              if not kept_any:
+                  return None, dropped
+              old = sum(1 for x in out if x[:1] in (" ", "-"))
+              new = sum(1 for x in out if x[:1] in (" ", "+"))
+              hdr = "@@ -%s,%d +%s,%d @@%s" % (m.group(1), old, m.group(3), new, m.group(5))
+              return hdr + "\n" + "\n".join(out) + "\n", dropped
+          text = open(sys.argv[1]).read()
+          out, kept = [], 0
+          for part in re.split(r"(?m)^(?=diff --git )", text):
+              m = re.match(r"diff --git a/(\S+) b/(\S+)", part)
+              if not m:
+                  continue
+              path = m.group(2)
+              pieces = re.split(r"(?m)^(?=@@ )", part)
+              head, hunks = pieces[0], pieces[1:]
+              if path.startswith("security/") or "new file mode" in head or not hunks:
+                  continue
+              keep = []
+              for h in hunks:
+                  added = "\n".join(l[1:] for l in h.split("\n")[1:] if l.startswith("+") and not l.startswith("+++"))
+                  if path in OWN or (HOOK.search(added) and not core_left(added)):
+                      keep.append(h if h.endswith("\n") else h + "\n")
+                      continue
+                  nh, dropped = filter_hunk(h)
+                  for d in dropped:
+                      print("DROPPED piece in", path, ":\n" + d + "\n----")
+                  if nh:
+                      keep.append(nh)
+              if keep:
+                  out.append(head + "".join(keep))
+                  kept += len(keep)
+          open(sys.argv[2], "w").write("".join(out))
+          print("hook hunks taken from the port patch:", kept)
+          PYEOF
+            echo "=== KSU hook hunks from the v2.3.0 port" | tee -a patch.log
+            patch -p1 -F3 -N --batch --no-backup-if-mismatch < ../hooks-from-port.patch 2>&1 | tee -a patch.log || true
+          else
+            git apply --reject --whitespace=nowarn "$PATCH_FILE" 2>&1 | tee patch.log || true
+          fi
+          echo "Rejected hunks:"; find . -name '*.rej' | sort | tee -a patch.log
+          # Only the 3 known spots are fixed by hand below. Anything else means the kernel source changed.
+          UNEXPECTED=$(find . -name '*.rej' | sort | grep -vxE './fs/Makefile.rej|./fs/proc/cmdline.c.rej|./kernel/reboot.c.rej|./fs/namespace.c.rej|./fs/stat.c.rej' || true)
+          if [ -n "$UNEXPECTED" ]; then
+            echo "::error::SUSFS patch rejected hunks in files beyond the 3 known ones (kernel source changed). Send me this log."
+            { for f in $UNEXPECTED; do echo "=== $f"; cat "$f"; done; } | tee -a patch.log
+            exit 1
+          fi
+
+      - name: Hand fixes for the 3 rejected spots
+        if: ${{ inputs.with_root }}
+        run: |
+          set -e
+          python3 - << 'PYEOF'
+          import re
+          def edit(path, fn):
+              s = open(path).read()
+              n = fn(s)
+              if n is None:
+                  print("ALREADY DONE:", path)
+                  return
+              open(path, "w").write(n)
+              print("EDITED:", path)
+
+          def mk(s):
+              if "susfs.o" in s:
+                  return None
+              k = "ifeq ($(CONFIG_BLOCK),y)"
+              assert k in s, "fs/Makefile anchor not found"
+              return s.replace(k, "obj-$(CONFIG_KSU_SUSFS) += susfs.o\n\n" + k, 1)
+
+          def cl(s):
+              if "susfs_spoof_cmdline_or_bootconfig" in s:
+                  return None
+              inc = "#include <linux/seq_file.h>\n"
+              assert inc in s, "cmdline.c include anchor not found"
+              s = s.replace(inc, inc + "#include <linux/jump_label.h>\n", 1)
+              a = "static char proc_command_line[COMMAND_LINE_SIZE];\n"
+              assert a in s, "cmdline.c buffer anchor not found"
+              ext = ("\n#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+                     "extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;\n"
+                     "extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);\n"
+                     "#endif\n")
+              s = s.replace(a, a + ext, 1)
+              b = "\tseq_puts(m, proc_command_line);\n"
+              assert b in s, "cmdline.c show anchor not found"
+              hook = ("#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+                      "\tif (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {\n"
+                      "\t\tsusfs_spoof_cmdline_or_bootconfig(m);\n"
+                      "\t\treturn 0;\n"
+                      "\t}\n"
+                      "#endif\n")
+              return s.replace(b, hook + b, 1)
+
+          def ns(s):
+              # SUSFS lets the ksu domain take its own vfsmount. On kernels with the new mount API
+              # (fs_context) the allocation lives in vfs_create_mount(), on old ones in vfs_kern_mount().
+              if "bypass_orig_flow:" in s:
+                  return None
+              pat = re.compile(r"^([ \t]*)(mnt\s*=\s*alloc_vfsmnt\(([^;]*)\);)[ \t]*\n", re.M)
+              for fn_name in ("vfs_create_mount", "vfs_kern_mount"):
+                  m = re.search(r"\b" + fn_name + r"\s*\([^;{]*\)\s*\{", s)
+                  if not m:
+                      continue
+                  end = s.find("\n}\n", m.end())
+                  body = s[m.start():end + 3]
+                  mm = pat.search(body)
+                  if not mm:
+                      continue
+                  arg = mm.group(3)
+                  print("ns: patching", fn_name, "alloc_vfsmnt(" + arg + ")")
+                  pre = ("#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                         "\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {\n"
+                         "\t\tif (susfs_is_current_ksu_domain()) {\n"
+                         "\t\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt(" + arg + ");\n"
+                         "\t\t\tgoto bypass_orig_flow;\n"
+                         "\t\t}\n"
+                         "\t}\n"
+                         "#endif\n\n")
+                  post = ("\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                          "bypass_orig_flow:\n"
+                          "#endif\n")
+                  nb = body[:mm.start()] + pre + mm.group(0) + post + body[mm.end():]
+                  return s[:m.start()] + nb + s[m.start() + len(body):]
+              print("=== relevant lines in fs/namespace.c:")
+              for n, l in enumerate(s.split("\n"), 1):
+                  if "alloc_vfsmnt" in l or "vfs_create_mount" in l or "vfs_kern_mount" in l or "fc_mount" in l:
+                      print(n, l)
+              raise AssertionError("namespace.c: no alloc_vfsmnt call found in vfs_create_mount / vfs_kern_mount")
+
+          def rb(s):
+              if "extern int ksu_handle_sys_reboot" in s:
+                  return None
+              k = "DEFINE_MUTEX(system_transition_mutex);\n"
+              assert k in s, "reboot.c anchor not found"
+              ext = ("\n#ifdef CONFIG_KSU_SUSFS\n"
+                     "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+                     "#endif\n")
+              return s.replace(k, k + ext, 1)
+
+          import os
+          # only fix a spot if the patch really rejected it
+          if os.path.exists("fs/Makefile.rej"): edit("fs/Makefile", mk)
+          if os.path.exists("fs/proc/cmdline.c.rej"): edit("fs/proc/cmdline.c", cl)
+          if os.path.exists("kernel/reboot.c.rej"): edit("kernel/reboot.c", rb)
+          def ins_rej(path):
+              # a rejected hunk that only ADDS lines: put them back before the first line of trailing context
+              rp = path + ".rej"
+              if not os.path.exists(rp):
+                  return
+              r = open(rp).read()
+              assert "ksu_" in r, "unexpected reject in " + path
+              src = open(path).read().split("\n")
+              for h in re.split(r"(?m)^(?=@@ )", r)[1:]:
+                  hl = h.split("\n")[1:]
+                  assert not any(l.startswith("-") for l in hl), "reject with removals in " + path
+                  plus = [i for i, l in enumerate(hl) if l.startswith("+")]
+                  adds = [hl[i][1:] for i in plus]
+                  if "\n".join(adds) in "\n".join(src):
+                      print("ins_rej: already present in", path); continue
+                  lead = [l[1:] for l in hl[:plus[0]] if l.startswith(" ") and l[1:].strip()]
+                  trail = [l[1:] for l in hl[plus[-1] + 1:] if l.startswith(" ") and l[1:].strip()]
+                  assert trail, "no trailing context to anchor " + path
+                  start = 0
+                  if lead:
+                      for i, l in enumerate(src):
+                          if l == lead[-1]:
+                              start = i
+                  pos = next((i for i in range(start, len(src)) if src[i] == trail[0]), None)
+                  assert pos is not None, "anchor line not found in " + path + ": " + trail[0]
+                  src[pos:pos] = adds
+                  print("ins_rej: restored", len(adds), "lines in", path, "before line", pos + 1)
+              open(path, "w").write("\n".join(src))
+          ins_rej("fs/stat.c")
+          if os.path.exists("fs/namespace.c.rej"):
+              rej = open("fs/namespace.c.rej").read()
+              assert "vfs_kern_mount" in rej and rej.count("@@ -") == 1, "unexpected namespace.c reject"
+              edit("fs/namespace.c", ns)
+          PYEOF
+          find . -name '*.rej' -delete
+          find . -name '*.orig' -delete
+          test -f fs/susfs.c && echo "fs/susfs.c present"
+          ls drivers/kernelsu/ | head -5
+
+      - name: SUSFS v2.4.0 fixes for 4.19
+        if: ${{ inputs.with_root && inputs.susfs_v24 }}
+        run: |
+          set -e
+          python3 - << 'PYEOF'
+          import re, os
+          p = "fs/susfs.c"
+          s = open(p).read()
+          # 1) kfree_rcu(NULL) panics on 4.19 the first time the sus_path uid filter is set
+          lines = s.split("\n")
+          out = []
+          n = 0
+          for i, l in enumerate(lines):
+              if l.strip().startswith("kfree_rcu(old_bitmap"):
+                  prev = next((x for x in reversed(out) if x.strip()), "")
+                  if "old_bitmap" not in prev:
+                      ind = l[:len(l) - len(l.lstrip())]
+                      out.append(ind + "if (old_bitmap)")
+                      out.append("\t" + l)
+                      n += 1
+                      continue
+              out.append(l)
+          s = "\n".join(out)
+          print("kfree_rcu NULL guards added:", n)
+          # 2) isolated processes (uid >= 90000) must not see sus paths
+          k = s.find("susfs_is_uid_allowed_for_sus_path")
+          if k >= 0:
+              head, tail = s[:k], s[k:]
+              tail, c = re.subn(r"(if \(uid >= 90000\)\s*return) true;", r"\1 false;", tail, count=1)
+              s = head + tail
+              print("isolated process fix applied:", c)
+          else:
+              print("susfs_is_uid_allowed_for_sus_path not found")
+          open(p, "w").write(s)
+
+          # 3) static symbol exports BakaSU needs when CONFIG_KALLSYMS_ALL is off (harmless if already non-static)
+          def unstatic(path, patterns):
+              if not os.path.exists(path):
+                  print("missing", path); return
+              t = open(path).read()
+              for pat in patterns:
+                  t, c = re.subn(pat, r"\1", t, flags=re.M)
+                  print(path, pat.split("\\b")[1] if "\\b" in pat else pat, "->", c, "changed")
+              open(path, "w").write(t)
+          unstatic("security/selinux/selinuxfs.c", [
+              r"^static\s+(ssize_t\s+\(\*write_op\[\]\))",
+              r"^static\s+(const\s+struct\s+file_operations\s+sel_handle_status_ops\b)"])
+          unstatic("security/selinux/ss/services.c", [
+              r"^static\s+(\w[\w\s\*]*\bsecurity_dump_masked_av\s*\()",
+              r"^static\s+(\w[\w\s\*]*\bcontext_struct_compute_av\s*\()"])
+          unstatic("security/selinux/hooks.c", [
+              r"^static\s+(\w[\w\s\*]*\binode_doinit_with_dentry\s*\()",
+              r"^static\s+(\w[\w\s\*]*\bselinux_inode_setxattr\s*\()"])
+          PYEOF
+          echo "--- SUSFS Kconfig symbols:"; grep -rhn "^config KSU_SUSFS" BakaSU/kernel/Kconfig fs/Kconfig 2>/dev/null | tee -a patch.log || true
+
+      - name: BakaSU hook sites (add setresuid hook if missing, then list all)
+        if: ${{ inputs.with_root }}
+        run: |
+          set -e
+          python3 - << 'PYEOF'
+          import re
+          p = "kernel/sys.c"
+          s = open(p).read()
+          if "ksu_handle_setresuid" in s:
+              print("setresuid hook already present")
+          else:
+              m = re.search(r"(long __sys_setresuid\([^)]*\)|SYSCALL_DEFINE3\(setresuid,[^)]*\))\s*\{", s)
+              assert m, "kernel/sys.c: setresuid function not found"
+              k = s.find("kruid = make_kuid(", m.end())
+              assert k >= 0 and k - m.end() < 1500, "kernel/sys.c: make_kuid line not found after setresuid"
+              ls = s.rfind("\n", 0, k) + 1
+              hook = ("#if defined(CONFIG_KSU_SUSFS) || defined(CONFIG_KSU_MANUAL_HOOK)\n"
+                      "\t(void)ksu_handle_setresuid(ruid, euid, suid);\n"
+                      "#endif\n\n")
+              s = s[:ls] + hook + s[ls:]
+              incs = list(re.finditer(r"^#include .*\n", s, re.M))
+              assert incs, "kernel/sys.c: no #include found"
+              e = incs[-1].end()
+              decl = ("\n#if defined(CONFIG_KSU_SUSFS) || defined(CONFIG_KSU_MANUAL_HOOK)\n"
+                      "extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n"
+                      "#endif\n")
+              s = s[:e] + decl + s[e:]
+              open(p, "w").write(s)
+              print("setresuid hook added to", m.group(1).split("(")[0])
+          PYEOF
+          echo "--- hook sites BakaSU checks:" > /tmp/hooks.txt
+          BAD=0
+          need() { f="$1"; shift; for n in "$@"; do if grep -q "$n" "$f" 2>/dev/null; then echo "ok       $f  $n" >> /tmp/hooks.txt; else echo "MISSING  $f  $n" >> /tmp/hooks.txt; BAD=1; fi; done; }
+          need fs/read_write.c ksu_handle_sys_read
+          need fs/stat.c ksu_handle_stat ksu_handle_vfs_fstat
+          need fs/exec.c ksu_handle_execveat
+          need fs/open.c ksu_handle_faccessat
+          need kernel/reboot.c ksu_handle_sys_reboot
+          need kernel/sys.c ksu_handle_setresuid
+          need drivers/input/input.c ksu_handle_input_handle_event
+          tee -a patch.log < /tmp/hooks.txt
+          echo "--- old hooks that BakaSU refuses:" | tee -a patch.log
+          grep -rnE "ksu_vfs_read_hook|ksu_init_rc_hook|ksu_execveat_hook|ksu_input_hook|is_ksu_transition" fs drivers/input security kernel 2>/dev/null | grep -v "^drivers/kernelsu" | tee -a patch.log || true
+          echo "(list is informational; BakaSU's own check at build time decides)"
+
+      - name: Compatibility stub for newer BakaSU (SUSFS port is v2.3.0)
+        if: ${{ inputs.with_root }}
+        run: |
+          set -e
+          FN=susfs_parse_sus_path_app_strings
+          if grep -rq "$FN" BakaSU/kernel && ! grep -q "$FN" fs/susfs.c include/linux/susfs.h; then
+            echo "BakaSU calls $FN but the SUSFS port does not have it. Adding an empty stub so the build compiles."
+            test -f include/linux/susfs.h || { echo "::error::include/linux/susfs.h not found, cannot add stub"; exit 1; }
+            printf '\n#ifdef CONFIG_KSU_SUSFS\nvoid %s(void);\n#endif\n' "$FN" >> include/linux/susfs.h
+            printf '\nvoid %s(void) { }\n' "$FN" >> fs/susfs.c
+            echo "SUSFS_STUB=1" >> $GITHUB_ENV
+          else
+            echo "No app-strings stub needed."
+          fi
+          python3 - << 'PYEOF'
+          import os, re, subprocess
+          SYM = "susfs_set_sus_path_uid_filter"
+          CMD = "CMD_SUSFS_SET_SUS_PATH_UID_FILTER"
+          def kernel_has(sym):
+              return any(os.path.exists(f) and sym in open(f).read()
+                         for f in ("fs/susfs.c", "include/linux/susfs.h", "include/linux/susfs_def.h"))
+          used = subprocess.run(["grep", "-rl", SYM, "BakaSU/kernel"], capture_output=True, text=True).stdout.strip()
+          if used and not kernel_has(SYM):
+              print("BakaSU uses", SYM, "but the SUSFS port does not have it: adding an inactive stub (returns -EOPNOTSUPP)")
+              d = open("include/linux/susfs_def.h").read()
+              if CMD not in d:
+                  vals = [int(v, 16) for v in re.findall(r"#define\s+CMD_SUSFS_\w+\s+(0x[0-9a-fA-F]+)", d)]
+                  new = hex(max(vals) + 1) if vals else "0x60099"
+                  k = d.rfind("#endif")
+                  line = "#define " + CMD + " " + new + "\n"
+                  d = d[:k] + line + d[k:] if k >= 0 else d + line
+                  open("include/linux/susfs_def.h", "w").write(d)
+                  print("defined", CMD, new)
+              # a macro, not a function: it accepts any arguments and avoids -Wstrict-prototypes errors
+              h = open("include/linux/susfs.h").read()
+              k = h.rfind("#endif")
+              decl = "#define " + SYM + "(...) (-95) /* -EOPNOTSUPP: uid filter not in the v2.3.0 port */\n"
+              h = h[:k] + decl + h[k:] if k >= 0 else h + decl
+              open("include/linux/susfs.h", "w").write(h)
+              open(os.environ["GITHUB_ENV"], "a").write("SUSFS_STUB=1\n")
+          else:
+              print("No uid-filter stub needed.")
+
+          # helper used by the hook sites taken from the v2.3.0 port: copy its definition if v2.4.0 lacks it
+          import glob
+          HSYM = "susfs_is_current_proc_no_su"
+          used_h = subprocess.run(["grep", "-rl", HSYM, "fs", "kernel", "drivers/input"], capture_output=True, text=True).stdout.strip()
+          if used_h and not kernel_has(HSYM):
+              pp = glob.glob("../susfs-port/patches/*/0002-susfs-v2.3.0-4.19.patch")
+              assert pp, "port patch not found"
+              added = "\n".join(l[1:] for l in open(pp[0]).read().split("\n") if l.startswith("+") and not l.startswith("+++"))
+              m = re.search(r"(?ms)^(static\s+inline[^\n]*\b" + HSYM + r"\s*\([^)]*\)\s*\{.*?^\})", added)
+              if m:
+                  h = open("include/linux/susfs.h").read()
+                  k = h.rfind("#endif")
+                  blk = "\n#ifdef CONFIG_KSU_SUSFS\n" + m.group(1) + "\n#endif\n"
+                  h = h[:k] + blk + h[k:] if k >= 0 else h + blk
+                  open("include/linux/susfs.h", "w").write(h)
+                  print("copied static inline", HSYM, "from the v2.3.0 port into susfs.h")
+              else:
+                  m = re.search(r"(?ms)^([A-Za-z_][^\n;]*\b" + HSYM + r"\s*\([^)]*\)\s*\{.*?^\})", added)
+                  assert m, HSYM + " definition not found in the port patch"
+                  body = m.group(1)
+                  proto = body.split("{")[0].strip().rstrip() + ";"
+                  open("fs/susfs.c", "a").write("\n" + body + "\n")
+                  h = open("include/linux/susfs.h").read()
+                  k = h.rfind("#endif")
+                  blk = "\n#ifdef CONFIG_KSU_SUSFS\n" + proto + "\n#endif\n"
+                  h = h[:k] + blk + h[k:] if k >= 0 else h + blk
+                  open("include/linux/susfs.h", "w").write(h)
+                  print("copied", HSYM, "from the v2.3.0 port into fs/susfs.c")
+          else:
+              print("helper", HSYM, "not needed or already there")
+          PYEOF
+
+      - name: Skip OnePlus 6T (fajita) overlays
+        run: |
+          python3 - << 'PYEOF'
+          import re
+          p = "arch/arm64/boot/dts/qcom/Makefile"
+          s = open(p).read()
+          n, c = re.subn(r"fajita[A-Za-z0-9_.+-]*\.dtbo?", "", s)
+          open(p, "w").write(n)
+          print("removed fajita entries:", c)
+          PYEOF
+          grep -n "fajita" arch/arm64/boot/dts/qcom/Makefile || echo "no fajita left in qcom/Makefile"
+
+      - name: Make newer-clang warning flags harmless for clang 14
+        run: |
+          # New kernel source passes -Wno-cast-function-type-strict (clang 16+). Runner clang is 14 and treats it as an error.
+          grep -rlE --include='Makefile*' --include='*.mk' -e 'cast-function-type-strict' . 2>/dev/null | grep -v '^./BakaSU' | xargs -r sed -i 's/-Wno-cast-function-type-strict//g' || true
+          grep -rn "cast-function-type-strict" --include='Makefile*' . | head || echo "flag removed"
+
+      - name: Configure
+        run: |
+          set -eo pipefail
+          export ARCH=arm64
+          ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- KCFLAGS=-Wno-unknown-warning-option"
+          echo "ARGS=$ARGS" >> $GITHUB_ENV
+          make $ARGS vendor/sdm845-perf_defconfig 2>&1 | tee build.log
+          if [ -f arch/arm64/configs/vendor/enchilada.config ]; then
+            scripts/kconfig/merge_config.sh -m -O out out/.config arch/arm64/configs/vendor/enchilada.config 2>&1 | tee -a build.log
+          fi
+          printf '# CONFIG_FUSE_BPF is not set\nCONFIG_MSM_VIDC_LEGACY_V4L2=y\n' > extra.fragment
+          scripts/kconfig/merge_config.sh -m -O out out/.config extra.fragment 2>&1 | tee -a build.log
+          if [ "${{ inputs.with_root }}" = "true" ]; then
+            echo "--- susfs.fragment:"; cat ../susfs-port/config/susfs.fragment
+            scripts/kconfig/merge_config.sh -m -O out out/.config ../susfs-port/config/susfs.fragment 2>&1 | tee -a build.log
+          fi
+          make $ARGS olddefconfig 2>&1 | tee -a build.log
+          grep -E "CONFIG_FUSE_BPF|CONFIG_MSM_VIDC_LEGACY_V4L2" out/.config
+          if [ "${{ inputs.with_root }}" = "true" ]; then
+            echo "--- KSU related config:"; grep -E "^CONFIG_KSU" out/.config | head -80
+            grep -E "^CONFIG_KSU(_SUSFS)?=y" out/.config || { echo "KSU/SUSFS CONFIG DID NOT STICK:"; grep -i ksu out/.config | head -30; exit 1; }
+          fi
+
+      - name: Build
+        run: |
+          set -eo pipefail
+          make -j$(nproc) $ARGS 2>&1 | tee -a build.log
+
+      - name: Show real error
+        if: failure()
+        run: |
+          grep -nE "ERROR:|error:|undefined reference|\*\*\* \[" build.log | head -30 || true
+          echo "---- single-thread rerun to expose the first error ----"
+          make -j1 $ARGS 2>&1 | grep -E -B3 -A6 "ERROR:|error:|\*\*\* \[" | head -60 || true
+
+      - name: Show kernel version
+        run: |
+          cat out/include/config/kernel.release
+          ls -l out/arch/arm64/boot/
+
+      - name: Sanity check root is built in
+        if: ${{ inputs.with_root }}
+        run: |
+          strings out/vmlinux | grep -m5 -iE "susfs|kernelsu|bakasu" || echo "WARNING: no KSU/SUSFS strings found in vmlinux"
+
+      - name: Package with AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          rm -rf ak3/.git ak3/README.md
+          for f in Image.gz-dtb Image-dtb Image.gz Image; do
+            if [ -f out/arch/arm64/boot/$f ]; then echo "Using $f"; cp out/arch/arm64/boot/$f ak3/; break; fi
+          done
+          cat > ak3/anykernel.sh << 'AKEOF'
+          properties() { '
+          kernel.string=OP6 BakaSU + SUSFS kernel
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=enchilada
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          AKEOF
+          if [ "${{ inputs.with_root }}" = "true" ]; then N=OP6-BakaSU-SUSFS-kernel; else N=OP6-baseline-kernel; fi
+          echo "ZIPNAME=$N" >> $GITHUB_ENV
+          cd ak3 && zip -r9 ../$N.zip . -x '.git*'
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.publish_release }}
+        with:
+          name: ${{ env.ZIPNAME }}
+          path: ${{ env.ZIPNAME }}.zip
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          KREL=$(cat out/include/config/kernel.release)
+          KPREFIX="${KREL%%-perf*}"
+          TAG="op6-$(date +%Y%m%d-%H%M)"
+          TITLE="OnePlus 6 BakaSU + SUSFS kernel - $(date +'%B %-d') update"
+          HASH=$(sha256sum "$ZIPNAME.zip" | cut -d' ' -f1)
+          {
+            echo "OnePlus 6 (enchilada) kernel for LineageOS 24.0 (Android 17)"
+            echo ""
+            echo "- Kernel: $KREL"
+            echo "- Kernel source: ${{ inputs.source_repo }}, commit ${{ env.SRC_SHA }}"
+            if [ "${{ inputs.with_root }}" = "true" ]; then
+              echo "- Root: BakaSU (ReSukiSU) $BAKASU_DESC (commit $BAKASU_SHA), with SUSFS ${SUSFS_MODE:-v2.3.0}"
+              echo "- Manager: BakaSU 35309 or older with UAPI 6 (35262 and 35309 tested). Do not use 35337 with this kernel yet. Updating the manager alone does not update the driver, so flash this zip again after every ROM update."
+            else
+              echo "- Plain kernel, no root"
+            fi
+            if [ "$SUSFS_STUB" = "1" ]; then echo "- Note: this BakaSU is newer than the SUSFS v2.3.0 port. The missing susfs_parse_sus_path_app_strings call is an empty stub, so app-based sus_path strings and the sus_path uid filter are inactive. Normal sus_path/sus_mount settings still work."; fi
+            echo "- SHA256: $HASH"
+            echo ""
+            echo "Only for a ROM whose kernel version starts with $KPREFIX. Back up your boot image first (Kernel Flasher > Backup). Flash the zip with Kernel Flasher or a custom recovery. Use at your own risk."
+            echo ""
+            echo "Source and build recipe: this repository, workflow build-bakasu.yml"
+          } > notes.md
+          ASSETS="$ZIPNAME.zip"
+          gh release create "$TAG" $ASSETS --repo "${{ github.repository }}" --title "$TITLE" --notes-file notes.md
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-info
+          include-hidden-files: true
+          path: |
+            build.log
+            patch.log
+            out/.config
+          if-no-files-found: ignore
