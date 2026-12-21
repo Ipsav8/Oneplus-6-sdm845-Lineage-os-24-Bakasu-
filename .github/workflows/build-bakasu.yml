@@ -135,10 +135,61 @@ jobs:
             # GNU patch with fuzz: the v2.4.0 patch was made for a slightly different 4.19 tree, so some context lines differ
             patch -p1 -F3 -N --batch --no-backup-if-mismatch < "$PATCH_FILE" 2>&1 | tee patch.log || true
             # SUSFS v2.4.0 has no KernelSU hook sites. Take only the hook hunks from the v2.3.0 port patch.
-            python3 - "$P/0002-susfs-v2.3.0-4.19.patch" ../hooks-from-port.patch << 'PYEOF'
+            python3 - "$P/0002-susfs-v2.3.0-4.19.patch" ../hooks-from-port.patch << 'PYEOF' | tee -a patch.log
           import re, sys
+          CORE = re.compile(r"susfs_|CONFIG_KSU_SUSFS_|\bmy_|SUS_")
+          def segments(run):
+              # split a run of added lines into self-contained pieces: #if..#endif groups, or plain code
+              segs, cur, depth = [], [], 0
+              for t in run:
+                  st = t.strip()
+                  if st.startswith("#if") and depth == 0 and cur:
+                      segs.append(cur); cur = []
+                  cur.append(t)
+                  if st.startswith("#if"):
+                      depth += 1
+                  elif st.startswith("#endif"):
+                      depth -= 1
+                      if depth <= 0:
+                          depth = 0; segs.append(cur); cur = []
+              if cur:
+                  segs.append(cur)
+              return segs
+          def keep_seg(seg):
+              txt = "\n".join(seg)
+              return "ksu_" in txt and not CORE.search(txt)
+          def filter_hunk(h):
+              lines = h.split("\n")
+              m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)", lines[0])
+              if not m:
+                  return None, []
+              body = lines[1:]
+              while body and body[-1] == "":
+                  body.pop()
+              out, dropped, kept_any, i = [], [], False, 0
+              while i < len(body):
+                  l = body[i]
+                  if l.startswith("+"):
+                      j = i
+                      while j < len(body) and body[j].startswith("+"):
+                          j += 1
+                      run = [x[1:] for x in body[i:j]]
+                      for seg in segments(run):
+                          if keep_seg(seg):
+                              out += ["+" + x for x in seg]; kept_any = True
+                          elif "ksu_" in "\n".join(seg):
+                              dropped.append("\n".join(seg).strip().split("\n")[0])
+                      i = j
+                  else:
+                      out.append(l); i += 1
+              if not kept_any:
+                  return None, dropped
+              old = sum(1 for x in out if x[:1] in (" ", "-"))
+              new = sum(1 for x in out if x[:1] in (" ", "+"))
+              hdr = "@@ -%s,%d +%s,%d @@%s" % (m.group(1), old, m.group(3), new, m.group(5))
+              return hdr + "\n" + "\n".join(out) + "\n", dropped
           text = open(sys.argv[1]).read()
-          out, dropped, kept = [], [], 0
+          out, kept = [], 0
           for part in re.split(r"(?m)^(?=diff --git )", text):
               m = re.match(r"diff --git a/(\S+) b/(\S+)", part)
               if not m:
@@ -150,20 +201,16 @@ jobs:
                   continue
               keep = []
               for h in hunks:
-                  added = "\n".join(l[1:] for l in h.split("\n")[1:] if l.startswith("+") and not l.startswith("+++"))
-                  if "ksu_" not in added:
-                      continue
-                  if re.search(r"susfs_|CONFIG_KSU_SUSFS_|\bmy_|SUS_", added):
-                      dropped.append(path + " " + h.split("\n")[0])
-                  else:
-                      keep.append(h)
+                  nh, dropped = filter_hunk(h)
+                  for d in dropped:
+                      print("DROPPED piece in", path, ":", d)
+                  if nh:
+                      keep.append(nh)
               if keep:
                   out.append(head + "".join(keep))
                   kept += len(keep)
           open(sys.argv[2], "w").write("".join(out))
           print("hook hunks taken from the port patch:", kept)
-          for d in dropped:
-              print("DROPPED (mixed with SUSFS core code):", d)
           PYEOF
             echo "=== KSU hook hunks from the v2.3.0 port" | tee -a patch.log
             patch -p1 -F3 -N --batch --no-backup-if-mismatch < ../hooks-from-port.patch 2>&1 | tee -a patch.log || true
